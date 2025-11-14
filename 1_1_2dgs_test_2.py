@@ -1,0 +1,406 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import torch.nn.functional as F
+from torch.optim.lr_scheduler import LinearLR
+import torch.nn as nn
+import torch
+import gc
+import os
+import imageio
+import yaml
+from torch.optim import Adam
+from datetime import datetime
+from PIL import Image
+import requests
+import wandb
+from wandb import Image as WandbImage
+import bm3d
+import math
+
+#data loading
+rss_data = np.load("image_gain_new.npy")
+rss_data = (rss_data + 147) / 100
+mask = np.load("building_mask.npy").astype(bool)
+mask = ~mask
+rss_data = mask * rss_data
+mask = np.expand_dims(mask, axis=-1)  # Expand dimensions to make it 3D
+rss_data = np.expand_dims(rss_data, axis=-1)  # Expand dimensions to make it 3D
+print(f"free space has totally {np.sum(mask)} points")
+print(f"obstacle space has totally {np.sum(~mask)} points")
+
+approx_image = torch.load("0_admm.pt", weights_only=True)
+approx_image = approx_image.unsqueeze(-1)
+approx_image = approx_image.float() #(256,256,1)
+app_2d = approx_image
+app_2d_np = app_2d.detach().cpu().numpy()
+
+def total_variation_loss(image):
+    """Total variation loss for image smoothing
+    Input: image of shape [H, W, C] or [B, C, H, W]
+    """
+    if image.dim() == 3:  # [H, W, C]
+        image = image.unsqueeze(0)  # Add batch dimension -> [1, H, W, C]
+        image = image.permute(0, 3, 1, 2)  # -> [1, C, H, W]
+    h_tv = torch.sum(torch.abs(image[:, :, 1:, :] - image[:, :, :-1, :]))
+    w_tv = torch.sum(torch.abs(image[:, :, :, 1:] - image[:, :, :, :-1]))
+    return (h_tv + w_tv)
+
+def generate_2D_gaussian_splatting(kernel_size, scale, rotation, coords, colours, image_size=(256, 256, 3), device="cpu"):
+    batch_size = colours.shape[0]
+
+    # Ensure scale and rotation have the correct shape
+    scale = scale.view(batch_size, 2)
+    rotation = rotation.view(batch_size)
+
+    # Compute the components of the covariance matrix
+    cos_rot = torch.cos(rotation)
+    sin_rot = torch.sin(rotation)
+
+    R = torch.stack([
+        torch.stack([cos_rot, -sin_rot], dim=-1),
+        torch.stack([sin_rot, cos_rot], dim=-1)
+    ], dim=-2)
+    S = torch.diag_embed(scale)
+
+    # Compute covariance matrix: RSS^TR^T
+    # covariance = R @ S @ S.transpose(-1, -2) @ R.transpose(-1, -2)
+    # since in 2D , SS^T = SS and since transpose potentially could cause memory access issue
+    covariance = R @ S @ S @ R.transpose(-1, -2)
+
+    # Compute inverse covariance
+    inv_covariance = torch.inverse(covariance)
+
+    # Create the kernel
+    x = torch.linspace(-5, 5, kernel_size, device=device) #5
+    y = torch.linspace(-5, 5, kernel_size, device=device) #5
+    xx, yy = torch.meshgrid(x, y, indexing='ij')
+    xy = torch.stack([xx, yy], dim=-1).unsqueeze(0).expand(batch_size, -1, -1, -1)
+    z = torch.einsum('bxyi,bij,bxyj->bxy', xy, -0.5 * inv_covariance, xy)
+    kernel = torch.exp(z) / (2 * torch.tensor(np.pi, device=device) * torch.sqrt(torch.det(covariance))).view(batch_size, 1, 1)
+
+    # Normalize the kernel
+    kernel_max = kernel.amax(dim=(-2, -1), keepdim=True)
+
+    kernel_normalized = kernel / (kernel_max + 1e-20)
+
+    # Reshape the kernel for RGB channels
+    channel = 1
+
+    kernel_rgb = kernel_normalized.unsqueeze(1).expand(-1, channel, -1, -1)
+
+    # Add padding to match image size
+    pad_h = image_size[0] - kernel_size
+    pad_w = image_size[1] - kernel_size
+
+    if pad_h < 0 or pad_w < 0:
+        raise ValueError("Kernel size should be smaller or equal to the image size.")
+
+    padding = (pad_w // 2, pad_w // 2 + pad_w % 2, pad_h // 2, pad_h // 2 + pad_h % 2)
+    kernel_rgb_padded = F.pad(kernel_rgb, padding, "constant", 0)
+
+    # Translate the kernel
+    b, c, h, w = kernel_rgb_padded.shape
+    theta = torch.zeros(b, 2, 3, dtype=torch.float32, device=device)
+    theta[:, 0, 0] = 1.0
+    theta[:, 1, 1] = 1.0
+    theta[:, :, 2] = coords
+
+    grid = F.affine_grid(theta, size=(b, c, h, w), align_corners=True)
+    kernel_rgb_padded_translated = F.grid_sample(kernel_rgb_padded, grid, align_corners=True)
+
+    rgb_values_reshaped = colours.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+    final_image_layers = rgb_values_reshaped * kernel_rgb_padded_translated
+    final_image = final_image_layers.sum(dim=0)
+    final_image = torch.clamp(final_image, 0, 1)
+    final_image = final_image.permute(1, 2, 0)
+
+    return final_image
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+#loss func for pure test image
+def create_window(window_size, channel):
+    def gaussian(window_size, sigma):
+        gauss = torch.exp(torch.tensor([-(x - window_size//2)**2/float(2*sigma**2) for x in range(window_size)]))
+        return gauss/gauss.sum()
+
+    _1D_window = gaussian(window_size, 1.5).unsqueeze(1)
+    _2D_window = _1D_window.mm(_1D_window.t()).float().unsqueeze(0).unsqueeze(0)
+    window = torch.autograd.Variable(_2D_window.expand(channel, 1, window_size, window_size).contiguous())
+
+    return window
+
+def ssim(img1, img2, window_size=11, size_average=True):
+
+    (_, _, channel) = img1.size()
+
+    img1 = img1.unsqueeze(0).permute(0, 3, 1, 2)
+    img2 = img2.unsqueeze(0).permute(0, 3, 1, 2)
+
+
+    # Parameters for SSIM
+    C1 = 0.01**2
+    C2 = 0.03**2
+
+    window = create_window(window_size, channel)
+
+    if img1.is_cuda:
+        window = window.cuda(img1.get_device())
+    window = window.type_as(img1)
+
+    mu1 = F.conv2d(img1, window, padding=window_size//2, groups=channel)
+    mu2 = F.conv2d(img2, window, padding=window_size//2, groups=channel)
+    mu1_sq = mu1.pow(2)
+    mu2_sq = mu2.pow(2)
+    mu1_mu2 = mu1 * mu2
+
+    sigma1_sq = F.conv2d(img1*img1, window, padding=window_size//2, groups=channel) - mu1_sq
+    sigma2_sq = F.conv2d(img2*img2, window, padding=window_size//2, groups=channel) - mu2_sq
+    sigma12 = F.conv2d(img1*img2, window, padding=window_size//2, groups=channel) - mu1_mu2
+
+    SSIM_numerator = ((2*mu1_mu2 + C1)*(2*sigma12 + C2))
+    SSIM_denominator = ((mu1_sq + mu2_sq + C1)*(sigma1_sq + sigma2_sq + C2))
+    SSIM = SSIM_numerator / SSIM_denominator
+
+    return torch.clamp((1 - SSIM) / 2, 0, 1), SSIM
+
+def d_ssim_loss(img1, img2, window_size=11, size_average=True):
+    return ssim(img1, img2, window_size, size_average)[0].mean()
+
+def SSIM_metric(img1, img2, window_size=11, size_average=True):
+    return ssim(img1, img2, window_size, size_average)[1].mean()
+
+def combined_loss(pred, target, lambda_param=0.5):
+    l2loss = nn.L1Loss() #nn.MSELoss()
+    return (1 - lambda_param) * l2loss(pred, target) + lambda_param * d_ssim_loss(pred, target)
+
+# Read the config.yml file
+with open('config.yml', 'r') as config_file:
+    config = yaml.safe_load(config_file)
+
+
+# Initialize Weights & Biases
+wandb.init(project="gaussian_splatting", entity="xiao-fu-lab", name='2dgs_init_with_admm', config=config)
+
+
+# Extract values from the loaded config
+KERNEL_SIZE = config["KERNEL_SIZE"]
+image_size = tuple(config["image_size"])
+primary_samples = config["primary_samples"]
+backup_samples = config["backup_samples"]
+num_epochs = config["num_epochs"]
+densification_interval = config["densification_interval"]
+learning_rate = config["learning_rate"]
+display_interval = config["display_interval"]
+grad_threshold = config["gradient_threshold"]
+gauss_threshold = config["gaussian_threshold"]
+display_loss = config["display_loss"]
+
+def give_required_data(input_coords, image_size):
+  # normalising pixel coordinates [-1,1]
+  coords = torch.tensor(input_coords / [image_size[0],image_size[1]], device=device).float()
+  center_coords_normalized = torch.tensor([0.5, 0.5], device=device).float()
+  coords = (center_coords_normalized - coords) * 2.0
+
+  # Fetching the colour of the pixels in each coordinates
+  colour_values = [app_2d_np[coord[0], coord[1]] for coord in input_coords]
+  colour_values_np = colour_values
+  colour_values_tensor =  torch.tensor(colour_values_np, device=device).float() #of shape (N, c), where c is channel = 1
+
+  return colour_values_tensor, coords
+
+starting_size = 500 #2000 #primary_samples
+left_over_size = 3000 #backup_samples
+num_gs = starting_size + left_over_size
+num_samples = 419
+
+PADDING = KERNEL_SIZE // 2
+original_array = rss_data
+original_array = np.array(original_array) #(64, 64, 1)
+nonzero_ori = original_array[mask]
+width, height, _ = original_array.shape
+
+image_array = original_array
+target_tensor = torch.tensor(image_array, dtype=torch.float32, device=device)
+
+#sample
+valid_indices = np.argwhere(mask.squeeze())  # Get indices of non-zero elements
+np.random.shuffle(valid_indices)
+coords = np.load("new_building_data_sampling.npy")
+coords_gs = valid_indices[:num_gs]
+print(f"Number of samples is {len(coords)} and coords shape is {coords.shape}")
+
+
+shape_ori = (256,256)
+coords_mask_sample = np.zeros(shape_ori, dtype=np.uint8)
+coords_mask_sample[coords[:, 0], coords[:, 1]] = 1
+coords_mask_sample = np.expand_dims(coords_mask_sample, axis=-1)
+print(f"sum0 = {np.count_nonzero(coords_mask_sample)}")
+print(f"sum1 = {np.count_nonzero(~mask)}")
+
+total_mask = 0 * (~mask).astype(np.uint8) + coords_mask_sample #exclude the building mask
+total_mask = torch.from_numpy(total_mask).to(device)
+
+print(f"total mask is {torch.count_nonzero(total_mask)}")
+colour_values, pixel_coords = give_required_data(coords_gs, image_size)
+pixel_coords = torch.atanh(pixel_coords)
+
+scale_values = torch.logit(torch.rand(num_gs, 2, device=device))
+rotation_values = torch.atanh(2 * torch.rand(num_gs, 1, device=device) - 1)
+alpha_values = torch.logit(torch.rand(num_gs, 1, device=device))
+W_values = torch.cat([scale_values, rotation_values, alpha_values, colour_values, pixel_coords], dim=1)
+
+
+persistent_mask = torch.cat([torch.ones(starting_size, dtype=bool),torch.zeros(left_over_size, dtype=bool)], dim=0)
+current_marker = starting_size
+
+W = nn.Parameter(W_values)
+optimizer = Adam([W], lr=learning_rate)
+scheduler = LinearLR(optimizer, start_factor=1.0, end_factor=1e-8, total_iters=num_epochs) #1e-8
+loss_history = []
+
+#get a good initialization for Gaussian splatting
+num_epochs = 1001
+densification_interval = 50
+remove_threshold = 0.01
+for epoch in range(num_epochs):
+    #find indices to remove and update the persistent mask
+    if epoch % (densification_interval + 1) == 0 and epoch > 0:
+        indices_to_remove = (torch.sigmoid(W[:, 3]) < remove_threshold).nonzero(as_tuple=True)[0]
+        if len(indices_to_remove) > 0:
+          print(f"number of pruned points: {len(indices_to_remove)}")
+        persistent_mask[indices_to_remove] = False
+        # Zero-out parameters and their gradients at every epoch using the persistent mask
+        W.data[~persistent_mask] = 0.0
+    gc.collect()
+    torch.cuda.empty_cache()
+    output = W[persistent_mask]
+    batch_size = output.shape[0]
+    scale = torch.sigmoid(output[:, 0:2])
+    rotation = np.pi / 2 * torch.tanh(output[:, 2])
+    alpha = torch.sigmoid(output[:, 3])
+    colours = torch.sigmoid(output[:, 4])
+    pixel_coords = torch.tanh(output[:, 5:7])
+    colours_with_alpha  = colours.view(batch_size, 1) * alpha.view(batch_size, 1) #shape is (N,1)
+    dropout_rate = 0.0
+    dropout_mask = ~(torch.rand(colours_with_alpha.shape[0], 1, device=device) < dropout_rate)
+    g_tensor_batch = generate_2D_gaussian_splatting(KERNEL_SIZE, scale, rotation, pixel_coords, ((1 / (1 - dropout_rate)) * dropout_mask * colours_with_alpha).squeeze(), image_size, device=device)
+    term1 = 0.8 * combined_loss(total_mask * target_tensor, total_mask * g_tensor_batch, lambda_param = 0.0)
+    term2 = 0.02 * combined_loss(torch.tensor(mask, device = device) * app_2d, g_tensor_batch, lambda_param = 0.2)
+    loss = term1 + term2
+    optimizer.zero_grad()
+    loss.backward()
+    # Apply zeroing out of gradients at every epoch
+    if persistent_mask is not None:
+        W.grad.data[~persistent_mask] = 0.0
+
+    if epoch % densification_interval == 0 and epoch > 0:
+      # Calculate the norm of gradients
+
+      #calulate a new loss with repect to value of W but not effect the W.grad
+      W_new = W.detach().clone()
+      W_new.requires_grad = True
+      new_pixel_coords = torch.tanh(W_new[persistent_mask][:, 5:7])
+      new_scale = torch.sigmoid(W_new[persistent_mask][:, 0:2])
+      new_rotation = np.pi / 2 * torch.tanh(W_new[persistent_mask][:, 2])
+      new_colours = torch.sigmoid(W_new[persistent_mask][:, 4])
+      new_colours_with_alpha  = new_colours.view(W_new[persistent_mask].shape[0], 1) * torch.sigmoid(W_new[persistent_mask][:, 3]).view(W_new[persistent_mask].shape[0], 1) #shape is (N,1)
+      g_tensor_batch_new = generate_2D_gaussian_splatting(KERNEL_SIZE, new_scale, new_rotation, new_pixel_coords, new_colours_with_alpha.squeeze(), image_size, device=device)
+      loss_term2_new = combined_loss(torch.tensor(mask, device = device) * app_2d, g_tensor_batch_new, lambda_param = 0.2)
+      gradient_norms = torch.norm(torch.autograd.grad(loss_term2_new, W_new, retain_graph=False, create_graph=False)[0][:, 5:7], dim=1, p=2)
+      
+      print(f"loss_term2: {loss_term2_new.item()}")
+
+    #   gradient_norms = torch.norm(W.grad[persistent_mask][:, 5:7], dim=1, p=2)
+      gaussian_norms = torch.norm(torch.sigmoid(W.data[persistent_mask][:, 0:2]), dim=1, p=2)
+      sorted_grads, sorted_grads_indices = torch.sort(gradient_norms, descending=True)
+      sorted_gauss, sorted_gauss_indices = torch.sort(gaussian_norms, descending=True)
+      large_gradient_mask = (sorted_grads > grad_threshold)
+      large_gradient_indices = sorted_grads_indices[large_gradient_mask]
+      large_gauss_mask = (sorted_gauss > gauss_threshold)
+      large_gauss_indices = sorted_gauss_indices[large_gauss_mask]
+      common_indices_mask = torch.isin(large_gradient_indices, large_gauss_indices)
+      common_indices = large_gradient_indices[common_indices_mask]
+      distinct_indices = large_gradient_indices[~common_indices_mask]
+
+      # Split points with large coordinate gradient and large gaussian values and descale their gaussian
+      if len(common_indices) > 0:
+        print(f"Number of splitted points: {len(common_indices)}")
+        start_index = current_marker + 1
+        end_index = current_marker + 1 + len(common_indices)
+        persistent_mask[start_index: end_index] = True
+        W.data[start_index:end_index, :] = W.data[common_indices, :]
+        scale_reduction_factor = 1.6 #1.6
+        W.data[start_index:end_index, 0:2] /= scale_reduction_factor
+        W.data[common_indices, 0:2] /= scale_reduction_factor
+        current_marker = current_marker + len(common_indices)
+
+      # Clone it points with large coordinate gradient and small gaussian values
+      if len(distinct_indices) > 0:
+        print(f"Number of cloned points: {len(distinct_indices)}")
+        start_index = current_marker + 1
+        end_index = current_marker + 1 + len(distinct_indices)
+        persistent_mask[start_index: end_index] = True
+        W.data[start_index:end_index, :] = W.data[distinct_indices, :]
+
+        # Calculate the movement direction based on the positional gradient
+        positional_gradients = W.grad[distinct_indices, 5:7]
+        gradient_magnitudes = torch.norm(positional_gradients, dim=1, keepdim=True)
+        normalized_gradients = positional_gradients / (gradient_magnitudes + 1e-15)  # Avoid division by zero
+        # Define a step size for the movement
+        step_size = 0.01
+        # Move the cloned Gaussians
+        W.data[start_index:end_index, 5:7] += step_size * normalized_gradients
+        current_marker = current_marker + len(distinct_indices)
+    optimizer.step()
+    scheduler.step()
+    with torch.no_grad():
+        loss_history.append(loss.item())
+        # real_loss, ssim_loss = evaluate_interpolation(g_tensor_batch, target_tensor, total_mask)
+        # real_loss = torch.linalg.norm((torch.tensor(mask, device = device) * g_tensor_batch.detach() - torch.tensor(mask, device = device) * target_tensor).squeeze(), 'fro')**2/(torch.linalg.norm((torch.tensor(mask, device = device) * target_tensor).squeeze(), 'fro')**2)
+        real_loss = torch.linalg.norm((torch.tensor(mask, device = device) * 10**((100 * g_tensor_batch.detach() - 147) / 10) - torch.tensor(mask, device = device) * 10**((100 * target_tensor - 147) / 10)).squeeze(), 'fro')**2/(torch.linalg.norm((torch.tensor(mask, device = device) * 10**((100 * target_tensor - 147) / 10)).squeeze(), 'fro')**2)
+        ssim_loss = SSIM_metric(torch.tensor(mask, device = device) * g_tensor_batch.detach() , torch.tensor(mask, device = device) * target_tensor)
+        wandb.log({"loss": loss.item(),
+                "RMSE": real_loss.item(),
+                "epoch": epoch,
+                "num_points": len(output),
+                "term1": term1.item(),
+                "term2": term2,
+                "ssim_loss": ssim_loss.item(),
+                })
+        if epoch % display_interval == 0:
+            num_subplots = 3
+            fig_size_width = 15
+            fig, ax = plt.subplots(1, num_subplots, figsize=(fig_size_width, 5))  # Adjust subplot to 1x3
+            # generated_array = g_tensor_batch.cpu().numpy()
+            # ax[0].contourf(mask.squeeze() * g_tensor_batch.detach().cpu().numpy()[:,:,0], cmap='jet', levels=1000) #add mask back later
+            # ax[0].set_title('2D Gaussian Splatting')
+            # ax[0].axis('off')
+
+            # ax[1].contourf(mask.squeeze() * target_tensor.cpu().detach().numpy()[:,:,0], cmap='jet', levels=1000)
+            # ax[1].set_title('Ground Truth')
+            # ax[1].axis('off')
+
+            # ax[2].contourf(mask.squeeze() * app_2d.cpu().detach().numpy()[:,:,0], cmap='jet', levels=1000)
+            # ax[2].set_title('Approx Image')
+            # ax[2].axis('off')
+            ax[0].contourf(mask.squeeze() * (100 * g_tensor_batch.detach().cpu().numpy()[:,:,0]- 147), cmap='jet', levels=1000) #add mask back later
+            ax[0].set_title('2D Gaussian Splatting')
+            ax[0].axis('off')
+
+            ax[1].contourf(mask.squeeze() * (100 * target_tensor.cpu().detach().numpy()[:,:,0] - 147), cmap='jet', levels=1000)
+            ax[1].set_title('Ground Truth')
+            ax[1].axis('off')
+
+            ax[2].contourf(mask.squeeze() * (100 * app_2d.cpu().detach().numpy()[:,:,0] - 147), cmap='jet', levels=1000)
+            ax[2].set_title('Approx Image')
+            ax[2].axis('off')
+            plt.tight_layout()
+            # Create filename
+            filename = f"init_epoch{epoch}.jpg"
+            fig.savefig(filename, dpi = 300, bbox_inches='tight')
+
+            plt.clf()  # Clear the current figure
+            plt.close()  # Close the current figure
+
+            print(f"Initialization: Epoch {epoch+1}/{num_epochs}, Loss: {loss.item()}, RMSE: {real_loss.item()} on {len(output)} points")

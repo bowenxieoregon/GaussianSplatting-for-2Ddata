@@ -1,0 +1,11 @@
+KERNEL_SIZE: 128 #101
+image_size: [256, 256, 1]
+primary_samples: 2000 
+backup_samples: 595
+num_epochs: 4001 
+densification_interval: 300
+learning_rate: 0.01 #0.008
+display_interval: 50
+gradient_threshold: 0.005 
+gaussian_threshold: 0.75 
+display_loss: False
